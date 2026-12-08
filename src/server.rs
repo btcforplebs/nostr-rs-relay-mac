@@ -988,7 +988,17 @@ pub fn start_server(settings: &Settings, shutdown_rx: MpscReceiver<()>) -> Resul
         let dedup_cache = if settings.spam_filter.deduplication.as_ref().map_or(false, |d| d.enabled) {
             let window = settings.spam_filter.deduplication.as_ref().map_or(900, |d| d.window_seconds);
             info!("Deduplication enabled with window: {} seconds", window);
-            Some(Arc::new(DedupCache::new(Duration::from_secs(window))))
+            let cache = Arc::new(DedupCache::new(Duration::from_secs(window)));
+            // Expire old entries so the cache can't grow without bound.
+            let purge_cache = cache.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(window.clamp(60, 3600)));
+                loop {
+                    tick.tick().await;
+                    purge_cache.purge();
+                }
+            });
+            Some(cache)
         } else {
             None
         };
@@ -1128,18 +1138,24 @@ fn check_spam(event: &Event, settings: &Settings, dedup_cache: Option<&Arc<Dedup
         }
     }
 
-    // Check blocked content
+    // Check blocked content (case-insensitive substring match)
     if let Some(blocked_content) = &settings.spam_filter.blocked_content {
+        let content = event.content.to_lowercase();
         for phrase in blocked_content {
-            if event.content.contains(phrase) {
+            if !phrase.is_empty() && content.contains(&phrase.to_lowercase()) {
                 debug!("Blocked event with banned content: {}", phrase);
                 return Err("blocked: content banned".to_string());
             }
         }
     }
     
-    // Check deduplication
-    if let Some(cache) = dedup_cache {
+    // Check deduplication. Only text notes and comments (kinds 1 and 1111) with
+    // content: the cache keys on pubkey+content, so applying it to every kind
+    // would reject a user's second "+" reaction or repost, and identical
+    // replaceable records (e.g. kind 30078 app data) re-published by clients.
+    if let Some(cache) = dedup_cache.filter(|_| {
+        (event.kind == 1 || event.kind == 1111) && !event.content.is_empty()
+    }) {
         if cache.check_and_add(&event.pubkey, &event.content) {
             debug!("Blocked duplicate event from: {}", event.pubkey);
             return Err("duplicate: message detected".to_string());
