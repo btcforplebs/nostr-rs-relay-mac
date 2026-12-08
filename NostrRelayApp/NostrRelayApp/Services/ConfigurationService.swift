@@ -28,6 +28,10 @@ struct RelayConfig: Codable, Equatable {
     var spamFilterEnabled: Bool = false
     var blockedPubkeys: [String] = []
     var blockedKeywords: [String] = []
+    // Rejects a repeat of the same text note (kind 1/1111) from the same key
+    // within the window. The relay only applies it to those kinds.
+    var dedupEnabled: Bool = true
+    var dedupWindowSeconds: Int = 900
 
     var appSpecific: AppSpecific = AppSpecific()
 
@@ -38,7 +42,7 @@ struct RelayConfig: Codable, Equatable {
         var verboseLogging: Bool = false // Full INFO relay logs (uses more energy)
         // Bumped when a stored value has to be re-defaulted. Files written
         // before this key existed decode as version 0.
-        var settingsVersion: Int = 1
+        var settingsVersion: Int = 2
 
         init() {}
 
@@ -55,10 +59,12 @@ struct RelayConfig: Codable, Equatable {
                 // the UI, so a stored `false` is a dead default rather than a
                 // user's choice. Adopt the new default exactly once.
                 autoStart = true
-                settingsVersion = 1
             } else {
                 autoStart = try c.decodeIfPresent(Bool.self, forKey: .autoStart) ?? true
             }
+            // Version-specific migrations that touch RelayConfig fields run in
+            // RelayConfig.init(from:), which reads the stored version itself.
+            settingsVersion = 2
         }
     }
 }
@@ -105,7 +111,34 @@ extension RelayConfig {
         if let v = try c.decodeIfPresent([String].self, forKey: .blockedPubkeys) { blockedPubkeys = v }
         if let v = try c.decodeIfPresent([String].self, forKey: .blockedKeywords) { blockedKeywords = v }
 
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .dedupEnabled) { dedupEnabled = v }
+        if let v = try c.decodeIfPresent(Int.self, forKey: .dedupWindowSeconds) { dedupWindowSeconds = v }
+
+        // Read the stored version before AppSpecific bumps it.
+        let storedVersion = (try? c.nestedContainer(keyedBy: VersionKeys.self, forKey: .appSpecific))
+            .flatMap { try? $0.decodeIfPresent(Int.self, forKey: .settingsVersion) } ?? 0
         if let v = try c.decodeIfPresent(AppSpecific.self, forKey: .appSpecific) { appSpecific = v }
+
+        if storedVersion < 2 {
+            // v2 (Dec 2026): the keyword list was saved under a key the relay
+            // never read, so it never blocked anything. Seed the domain from the
+            // ETH-airdrop reply wave of 2026-12-08 so the first fixed build
+            // stops it without a manual settings edit.
+            if !blockedKeywords.contains(where: { $0.caseInsensitiveCompare("evmnest") == .orderedSame }) {
+                blockedKeywords.append("evmnest")
+            }
+            spamFilterEnabled = true
+        }
+    }
+
+    private enum VersionKeys: String, CodingKey { case settingsVersion }
+
+    /// The settingsVersion stored in a settings.json blob (0 when absent).
+    static func storedSettingsVersion(in data: Data) -> Int {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let app = obj["appSpecific"] as? [String: Any],
+              let v = app["settingsVersion"] as? Int else { return 0 }
+        return v
     }
 }
 
@@ -166,10 +199,12 @@ class ConfigurationService: ObservableObject {
 
         // Load config
         self.config = RelayConfig()
+        var migratedSettings = false
         if fileManager.fileExists(atPath: configFileURL.path) {
             do {
                 let data = try Data(contentsOf: configFileURL)
                 self.config = try JSONDecoder().decode(RelayConfig.self, from: data)
+                migratedSettings = RelayConfig.storedSettingsVersion(in: data) < RelayConfig.AppSpecific().settingsVersion
             } catch {
                 // Keep the defaults, but say so rather than pretending the file was empty.
                 self.lastError = ConfigError.readFailed(path: configFileURL.path, underlying: error).localizedDescription
@@ -184,7 +219,14 @@ class ConfigurationService: ObservableObject {
         // back to — destroying a settings.json we failed to read — and would clear
         // the load error before the user ever saw it. An unreadable settings.json
         // now survives until the user explicitly saves over it.
-        if !fileManager.fileExists(atPath: tomlFileURL.path) {
+        if migratedSettings {
+            // A settings migration changed values the relay must see (v2 fixes
+            // the keyword key and seeds the content block). Persist it once:
+            // settings.json gets the new version, config.toml is regenerated
+            // unless the user runs a hand-edited TOML. Only reached when
+            // settings.json decoded, so this never overwrites an unreadable file.
+            _ = save()
+        } else if !fileManager.fileExists(atPath: tomlFileURL.path) {
             do {
                 try generateTOML().write(to: tomlFileURL, atomically: true, encoding: .utf8)
             } catch {
@@ -315,6 +357,12 @@ class ConfigurationService: ObservableObject {
         return lines.joined(separator: "\n        ")
     }
 
+    /// The relay reads `[spam_filter.deduplication]`; without the table dedup is off.
+    private func dedupSection() -> String {
+        guard config.dedupEnabled, config.dedupWindowSeconds > 0 else { return "" }
+        return "\n[spam_filter.deduplication]\nenabled = true\nwindow_seconds = \(config.dedupWindowSeconds)"
+    }
+
     private func generateTOML() -> String {
         var relayPageLine = ""
         if let landingPage = Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "templates") {
@@ -358,7 +406,8 @@ class ConfigurationService: ObservableObject {
         [spam_filter]
         enabled = \(config.spamFilterEnabled)
         blocked_pubkeys = [\(tomlStringArray(config.blockedPubkeys))]
-        blocked_keywords = [\(tomlStringArray(config.blockedKeywords))]
+        blocked_content = [\(tomlStringArray(config.blockedKeywords))]
+        \(dedupSection())
         """
     }
 }
