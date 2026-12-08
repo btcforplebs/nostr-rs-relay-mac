@@ -17,7 +17,7 @@ use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::RwLock;
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
@@ -29,8 +29,15 @@ const REQ_TIMEOUT: Duration = Duration::from_secs(30);
 /// A refresh that comes back with fewer than this fraction of the previous set
 /// is treated as a partial fetch and discarded.
 const MIN_KEEP_RATIO: f64 = 0.5;
+/// For 2 hops, at least this fraction of hop-1 keys must have had their
+/// contact list found. Judged on every refresh, including the first one, so a
+/// cold start whose hop-1 fetches timed out can't install (and cache) a
+/// hop-1-only set. Measured on prod 2026-12-08: 816 of 1,065 (77%).
+const MIN_HOP1_COVERAGE: f64 = 0.5;
+/// Retry interval while no set is loaded (gate failing open).
+const RETRY_WITHOUT_SET: Duration = Duration::from_secs(300);
 
-static TRUSTED: RwLock<Option<Arc<HashSet<String>>>> = RwLock::new(None);
+static TRUSTED: RwLock<Option<HashSet<String>>> = RwLock::new(None);
 
 /// What the gate says about one event.
 #[derive(Debug, PartialEq, Eq)]
@@ -58,11 +65,11 @@ pub fn decide(settings: &WotSettings, set: Option<&HashSet<String>>, event: &Eve
 /// Decision against the currently loaded set.
 pub fn check(settings: &WotSettings, event: &Event) -> Verdict {
     let guard = TRUSTED.read().unwrap_or_else(|e| e.into_inner());
-    decide(settings, guard.as_deref(), event)
+    decide(settings, guard.as_ref(), event)
 }
 
 fn install(set: HashSet<String>) {
-    *TRUSTED.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(set));
+    *TRUSTED.write().unwrap_or_else(|e| e.into_inner()) = Some(set);
 }
 
 fn current_len() -> usize {
@@ -206,8 +213,21 @@ fn save_cache(path: &Path, root: &str, hops: u8, set: &HashSet<String>) {
     }
 }
 
+/// How many hop-1 keys (the root's follows) had a contact list fetched.
+pub fn hop1_coverage(root: &str, lists: &HashMap<String, Event>) -> (usize, usize) {
+    let Some(root_list) = lists.get(root) else { return (0, 0) };
+    let hop1: HashSet<&String> = follows_of(root_list).collect();
+    let found = hop1.iter().filter(|k| lists.contains_key(k.as_str())).count();
+    (found, hop1.len())
+}
+
 /// Whether a freshly built set should replace the current one.
-pub fn accept_refresh(new_len: usize, old_len: usize) -> bool {
+/// `hop1` = (lists found, hop-1 size); only consulted for 2 hops.
+pub fn accept_refresh(hops: u8, hop1: (usize, usize), new_len: usize, old_len: usize) -> bool {
+    let (found, total) = hop1;
+    if hops >= 2 && total > 0 && (found as f64) < (total as f64) * MIN_HOP1_COVERAGE {
+        return false;
+    }
     old_len == 0 || (new_len as f64) >= (old_len as f64) * MIN_KEEP_RATIO
 }
 
@@ -222,8 +242,12 @@ async fn refresh_once(settings: &WotSettings, cache: &Path) {
         return;
     };
     let old = current_len();
-    if !accept_refresh(set.len(), old) {
-        warn!("wot: refresh found only {} keys vs {} before (partial fetch?); keeping the current set", set.len(), old);
+    let cov = hop1_coverage(&root, &lists);
+    if !accept_refresh(settings.hops, cov, set.len(), old) {
+        warn!(
+            "wot: partial fetch ({} keys vs {} before; {}/{} follow lists found); keeping the current set",
+            set.len(), old, cov.0, cov.1
+        );
         return;
     }
     info!("wot: trusted set refreshed: {} keys ({} lists, was {})", set.len(), lists.len(), old);
@@ -250,7 +274,8 @@ pub fn spawn(settings: WotSettings, data_dir: String) {
         let every = Duration::from_secs(settings.refresh_seconds.max(300));
         loop {
             refresh_once(&settings, &cache).await;
-            tokio::time::sleep(every).await;
+            let wait = if current_len() == 0 { RETRY_WITHOUT_SET.min(every) } else { every };
+            tokio::time::sleep(wait).await;
         }
     });
 }
@@ -333,9 +358,26 @@ mod tests {
 
     #[test]
     fn partial_refresh_is_rejected() {
-        assert!(accept_refresh(10, 0));
-        assert!(accept_refresh(30_000, 44_000));
-        assert!(!accept_refresh(1_000, 44_000));
+        let good = (816, 1065);
+        assert!(accept_refresh(2, good, 44_000, 0));
+        assert!(accept_refresh(2, good, 30_000, 44_000));
+        assert!(!accept_refresh(2, good, 1_000, 44_000));
+        // Cold start whose hop-1 fetches timed out: refused, not cached.
+        assert!(!accept_refresh(2, (40, 1065), 1_100, 0));
+        // 1 hop doesn't need follow lists.
+        assert!(accept_refresh(1, (0, 1065), 1_066, 0));
+        // Root follows nobody: nothing to cover.
+        assert!(accept_refresh(2, (0, 0), 1, 0));
+    }
+
+    #[test]
+    fn coverage_counts_found_follow_lists() {
+        let (a, b, c) = (key('a'), key('b'), key('c'));
+        let mut lists = HashMap::new();
+        lists.insert(a.clone(), ev(&a, 3, &[&b, &c]));
+        lists.insert(b.clone(), ev(&b, 3, &[]));
+        assert_eq!(hop1_coverage(&a, &lists), (1, 2));
+        assert_eq!(hop1_coverage(&key('d'), &lists), (0, 0));
     }
 
     #[test]
