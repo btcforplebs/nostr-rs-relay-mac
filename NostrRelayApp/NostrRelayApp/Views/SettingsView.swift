@@ -69,6 +69,22 @@ struct BasicSettingsView: View {
                         get: { configService.config.blockedKeywords.joined(separator: ", ") },
                         set: { configService.config.blockedKeywords = $0.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } }
                     ))
+                    Toggle("Only my web of trust can post notes", isOn: $configService.config.wotEnabled)
+                    if configService.config.wotEnabled {
+                        TextField("Your pubkey (hex)", text: $configService.config.wotRoot)
+                        if !configService.config.wotRoot.isEmpty && !RelayConfig.isHexPubkey(configService.config.wotRoot.trimmingCharacters(in: .whitespaces).lowercased()) {
+                            Text("Needs the 64-character hex pubkey, not an npub. The gate stays off until it's valid.")
+                                .font(.caption)
+                                .foregroundColor(.red)
+                        }
+                        Picker("Reach", selection: $configService.config.wotHops) {
+                            Text("People I follow").tag(1)
+                            Text("…and who they follow").tag(2)
+                        }
+                        Text("Notes, replies, reposts, reactions and comments from anyone else are refused. DMs, app data and everything else stay open to all.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
                 }
             }
             .disabled(configService.config.appSpecific.useManualConfig)

@@ -32,6 +32,15 @@ struct RelayConfig: Codable, Equatable {
     // within the window. The relay only applies it to those kinds.
     var dedupEnabled: Bool = true
     var dedupWindowSeconds: Int = 900
+    // Web-of-trust gate: only keys within `wotHops` follow-hops of `wotRoot`
+    // may publish notes, reposts, reactions and comments (kinds 1/6/7/1111).
+    // DMs (1059), app data (30078) and everything else stay open.
+    var wotEnabled: Bool = false
+    var wotRoot: String = "" // hex pubkey
+    var wotHops: Int = 2
+    // Contact lists are fetched from this relay itself plus these.
+    var wotSeedRelays: [String] = ["wss://relay.primal.net"]
+    var wotRefreshSeconds: Int = 3600
 
     var appSpecific: AppSpecific = AppSpecific()
 
@@ -42,7 +51,7 @@ struct RelayConfig: Codable, Equatable {
         var verboseLogging: Bool = false // Full INFO relay logs (uses more energy)
         // Bumped when a stored value has to be re-defaulted. Files written
         // before this key existed decode as version 0.
-        var settingsVersion: Int = 2
+        var settingsVersion: Int = 3
 
         init() {}
 
@@ -64,7 +73,7 @@ struct RelayConfig: Codable, Equatable {
             }
             // Version-specific migrations that touch RelayConfig fields run in
             // RelayConfig.init(from:), which reads the stored version itself.
-            settingsVersion = 2
+            settingsVersion = 3
         }
     }
 }
@@ -113,6 +122,11 @@ extension RelayConfig {
 
         if let v = try c.decodeIfPresent(Bool.self, forKey: .dedupEnabled) { dedupEnabled = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .dedupWindowSeconds) { dedupWindowSeconds = v }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .wotEnabled) { wotEnabled = v }
+        if let v = try c.decodeIfPresent(String.self, forKey: .wotRoot) { wotRoot = v }
+        if let v = try c.decodeIfPresent(Int.self, forKey: .wotHops) { wotHops = v }
+        if let v = try c.decodeIfPresent([String].self, forKey: .wotSeedRelays) { wotSeedRelays = v }
+        if let v = try c.decodeIfPresent(Int.self, forKey: .wotRefreshSeconds) { wotRefreshSeconds = v }
 
         // Read the stored version before AppSpecific bumps it.
         let storedVersion = (try? c.nestedContainer(keyedBy: VersionKeys.self, forKey: .appSpecific))
@@ -132,6 +146,10 @@ extension RelayConfig {
     }
 
     private enum VersionKeys: String, CodingKey { case settingsVersion }
+
+    static func isHexPubkey(_ s: String) -> Bool {
+        s.count == 64 && s.allSatisfy { ("0"..."9").contains($0) || ("a"..."f").contains($0) }
+    }
 
     /// The settingsVersion stored in a settings.json blob (0 when absent).
     static func storedSettingsVersion(in data: Data) -> Int {
@@ -363,6 +381,24 @@ class ConfigurationService: ObservableObject {
         return "\n[spam_filter.deduplication]\nenabled = true\nwindow_seconds = \(config.dedupWindowSeconds)"
     }
 
+    /// `[spam_filter.wot]`, only when enabled with a valid hex root. The relay
+    /// fetches contact lists from itself (loopback) plus the seed relays.
+    private func wotSection() -> String {
+        let root = config.wotRoot.trimmingCharacters(in: .whitespaces).lowercased()
+        guard config.wotEnabled, RelayConfig.isHexPubkey(root) else { return "" }
+        let seeds = ["ws://127.0.0.1:\(config.port)"] + config.wotSeedRelays.filter { !$0.isEmpty }
+        return """
+
+        [spam_filter.wot]
+        enabled = true
+        root = "\(root)"
+        hops = \(min(max(config.wotHops, 1), 2))
+        kinds = [1, 6, 7, 1111]
+        seed_relays = [\(tomlStringArray(seeds))]
+        refresh_seconds = \(max(config.wotRefreshSeconds, 300))
+        """
+    }
+
     private func generateTOML() -> String {
         var relayPageLine = ""
         if let landingPage = Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "templates") {
@@ -408,6 +444,7 @@ class ConfigurationService: ObservableObject {
         blocked_pubkeys = [\(tomlStringArray(config.blockedPubkeys))]
         blocked_content = [\(tomlStringArray(config.blockedKeywords))]
         \(dedupSection())
+        \(wotSection())
         """
     }
 }

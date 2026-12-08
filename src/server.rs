@@ -1003,6 +1003,13 @@ pub fn start_server(settings: &Settings, shutdown_rx: MpscReceiver<()>) -> Resul
             None
         };
 
+        if settings.spam_filter.enabled {
+            if let Some(wot) = settings.spam_filter.wot.as_ref().filter(|w| w.enabled) {
+                info!("Web-of-trust gate on: {} hop(s), kinds {:?}", wot.hops, wot.kinds);
+                crate::wot::spawn(wot.clone(), settings.database.data_directory.clone());
+            }
+        }
+
         // spawn the server on a new thread
         let server_thread = tokio::spawn(async move {
             let server = Server::bind(&socket_addr).serve(make_service_fn(|conn: &AddrStream| {
@@ -1149,6 +1156,20 @@ fn check_spam(event: &Event, settings: &Settings, dedup_cache: Option<&Arc<Dedup
         }
     }
     
+    // Web-of-trust gate: gated kinds (notes, reposts, reactions, comments)
+    // only from keys within the configured follow-hops of the root.
+    if let Some(wot) = settings.spam_filter.wot.as_ref().filter(|w| w.enabled) {
+        let whitelisted = settings
+            .spam_filter
+            .whitelist
+            .as_ref()
+            .map_or(false, |w| w.contains(&event.pubkey));
+        if !whitelisted && crate::wot::check(wot, event) == crate::wot::Verdict::Deny {
+            debug!("Blocked event outside web of trust: {}", event.pubkey);
+            return Err("blocked: not in this relay's web of trust".to_string());
+        }
+    }
+
     // Check deduplication. Only text notes and comments (kinds 1 and 1111) with
     // content: the cache keys on pubkey+content, so applying it to every kind
     // would reject a user's second "+" reaction or repost, and identical
