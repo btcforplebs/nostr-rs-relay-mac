@@ -192,6 +192,30 @@ pub struct SpamFilter {
     pub blocked_pubkeys: Option<Vec<String>>,
     pub whitelist: Option<Vec<String>>,
     pub deduplication: Option<DedupSettings>,
+    pub wot: Option<WotSettings>,
+}
+
+fn default_wot_hops() -> u8 { 2 }
+fn default_wot_kinds() -> Vec<u64> { vec![1, 6, 7, 1111] }
+fn default_wot_refresh() -> u64 { 3600 }
+
+/// Web-of-trust write gate (see src/wot.rs).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[allow(unused)]
+pub struct WotSettings {
+    pub enabled: bool,
+    /// Hex pubkey whose follows anchor the web of trust.
+    pub root: String,
+    #[serde(default = "default_wot_hops")]
+    pub hops: u8,
+    /// Kinds only trusted keys may publish. Everything else stays open.
+    #[serde(default = "default_wot_kinds")]
+    pub kinds: Vec<u64>,
+    /// Relays the contact lists are fetched from.
+    #[serde(default)]
+    pub seed_relays: Vec<String>,
+    #[serde(default = "default_wot_refresh")]
+    pub refresh_seconds: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -387,6 +411,7 @@ impl Default for Settings {
                 blocked_pubkeys: None,
                 whitelist: None,
                 deduplication: None,
+                wot: None,
             },
         }
     }
