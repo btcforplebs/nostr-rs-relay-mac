@@ -49,8 +49,26 @@ class RelayService: ObservableObject {
     private let maxLogLines = 500
 
     private var readinessTask: Task<Void, Never>?
+    private var signalSources: [DispatchSourceSignal] = []
 
     init() {
+        // launchd's bootout (and `kill`) sends SIGTERM, whose default action
+        // kills the app instantly — willTerminateNotification never fires and
+        // the relay was left running with launchd as its parent. Route the
+        // signals into a normal quit so the shutdown below runs. (SIGKILL and
+        // crashes can't be caught; the relay covers those itself by exiting
+        // when its parent disappears — NOSTR_RELAY_EXIT_WITH_PARENT.)
+        for sig in [SIGTERM, SIGINT, SIGHUP] {
+            signal(sig, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            source.setEventHandler {
+                RelayLogFile.shared.note("received signal \(sig); quitting")
+                NSApplication.shared.terminate(nil)
+            }
+            source.resume()
+            signalSources.append(source)
+        }
+
         // Quitting the app must take the relay down with it. Nothing in the
         // SwiftUI quit path calls stop(), and a Process child outlives its
         // parent on macOS — the orphan keeps the port and the DB open.
@@ -64,12 +82,16 @@ class RelayService: ObservableObject {
                 process.terminate()
                 // Give the relay a moment to checkpoint its WAL before the app
                 // exits, but never wedge the quit — past the deadline it keeps
-                // shutting down on its own, and killStaleProcesses() reaps any
-                // leftover on next start.
+                // shutting down on its own, and the next start waits for the
+                // port rather than launching a second relay.
                 let deadline = Date().addingTimeInterval(10)
                 while process.isRunning && Date() < deadline {
                     Thread.sleep(forTimeInterval: 0.1)
                 }
+                RelayLogFile.shared.note(process.isRunning
+                    ? "app quitting; relay still shutting down (it exits on its own when the app is gone)"
+                    : "app quitting; relay stopped")
+                RelayLogFile.shared.flush()
             }
         }
     }
@@ -92,15 +114,23 @@ class RelayService: ObservableObject {
         let verbose = configService.config.appSpecific.verboseLogging
 
         Task.detached(priority: .userInitiated) {
-            // Kill old processes, then wait until the port is actually free
-            Self.killStaleProcesses()
-            let portFree = await Self.waitForPortFree(port, timeout: 6.0)
+            // Never run two relays. A relay left by a previous app instance
+            // exits by itself within a few seconds of losing its parent, so
+            // wait for the port; if something still holds it, refuse rather
+            // than start a second relay (the old code SIGKILLed every
+            // nostr-rs-relay of this user, mid-write, then started anyway).
+            let portFree = await Self.waitForPortFree(port, timeout: 30.0)
+            let holder = portFree ? nil : Self.portHolder(port)
 
             await MainActor.run {
-                if !portFree {
-                    self.appendLog("Port \(port) is still in use; starting anyway.", type: .warning)
+                if let holder {
+                    let msg = "Port \(port) is held by \(holder); not starting a second relay."
+                    self.appendLog(msg, type: .error)
+                    RelayLogFile.shared.note(msg)
+                    self.statusMessage = "Port \(port) in use"
+                } else {
+                    self.launchProcess(binaryPath: binaryPath, configPath: configPath, port: port, verbose: verbose)
                 }
-                self.launchProcess(binaryPath: binaryPath, configPath: configPath, port: port, verbose: verbose)
                 self.isStarting = false
             }
         }
@@ -139,6 +169,8 @@ class RelayService: ObservableObject {
         var env = ProcessInfo.processInfo.environment
         // Quiet by default: INFO logs every connection which burns CPU on busy relays.
         env["RUST_LOG"] = verbose ? "info,nostr_rs_relay=info" : "warn,nostr_rs_relay=warn"
+        // The relay exits on its own if this app goes away (bootout, SIGKILL, crash).
+        env["NOSTR_RELAY_EXIT_WITH_PARENT"] = "1"
         process.environment = env
 
         let pipe = Pipe()
@@ -148,6 +180,7 @@ class RelayService: ObservableObject {
 
         pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
+            RelayLogFile.shared.write(data)
             if let text = String(data: data, encoding: .utf8), !text.isEmpty {
                 Task { @MainActor [weak self] in
                     self?.parseOutput(text)
@@ -169,6 +202,7 @@ class RelayService: ObservableObject {
                 self.lastExitCode = proc.terminationStatus
                 self.statusMessage = "Terminated (Code: \(proc.terminationStatus))"
                 self.appendLog("Process exit: \(proc.terminationStatus)", type: .warning)
+                RelayLogFile.shared.note("relay exited with status \(proc.terminationStatus)")
                 self.stdoutPipe?.fileHandleForReading.readabilityHandler = nil
             }
         }
@@ -183,6 +217,7 @@ class RelayService: ObservableObject {
             self.startCount += 1
             self.statusMessage = "Running"
             appendLog("Relay started successfully.", type: .info)
+            RelayLogFile.shared.note("relay started, pid \(process.processIdentifier)")
             startReadinessProbe(port: port)
         } catch {
             self.statusMessage = "Failed to start"
@@ -292,18 +327,23 @@ class RelayService: ObservableObject {
         }
     }
 
-    nonisolated private static func killStaleProcesses() {
+    /// "pid N (command)" of whatever listens on the port, for the refusal message.
+    nonisolated private static func portHolder(_ port: UInt16) -> String {
         let task = Process()
-        task.launchPath = "/usr/bin/pkill"
-        // Use pkill -9 -U <uid> to force kill only OUR instances
-        task.arguments = ["-9", "-U", "\(getuid())", "nostr-rs-relay"]
-
-        // Silence output (prevents "Unable to obtain a task name port right" noise)
-        task.standardOutput = Pipe()
+        task.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
+        task.arguments = ["-nP", "-iTCP:\(port)", "-sTCP:LISTEN", "-Fpc"]
+        let out = Pipe()
+        task.standardOutput = out
         task.standardError = Pipe()
-
-        try? task.run()
+        guard (try? task.run()) != nil else { return "another process" }
         task.waitUntilExit()
+        let text = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        var pid = "", cmd = ""
+        for line in text.split(separator: "\n") {
+            if line.hasPrefix("p"), pid.isEmpty { pid = String(line.dropFirst()) }
+            if line.hasPrefix("c"), cmd.isEmpty { cmd = String(line.dropFirst()) }
+        }
+        return pid.isEmpty ? "another process" : "pid \(pid) (\(cmd))"
     }
 
     /// Returns true once the port can be bound (i.e. the old process released it).
@@ -316,7 +356,28 @@ class RelayService: ObservableObject {
         return isPortFree(port)
     }
 
+    /// Free = nobody LISTENs on the port (any address). The bind probe alone
+    /// misses a listener on a specific address: with SO_REUSEADDR, binding
+    /// 0.0.0.0:port succeeds on macOS while 127.0.0.1:port is held, and the
+    /// app then started a second relay that died on bind (exit 101).
     nonisolated private static func isPortFree(_ port: UInt16) -> Bool {
+        listenerPID(port) == nil && bindProbe(port)
+    }
+
+    nonisolated private static func listenerPID(_ port: UInt16) -> String? {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
+        task.arguments = ["-nP", "-t", "-iTCP:\(port)", "-sTCP:LISTEN"]
+        let out = Pipe()
+        task.standardOutput = out
+        task.standardError = Pipe()
+        guard (try? task.run()) != nil else { return nil }
+        task.waitUntilExit()
+        let text = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        return text.split(separator: "\n").first.map(String.init)
+    }
+
+    nonisolated private static func bindProbe(_ port: UInt16) -> Bool {
         let sock = socket(AF_INET, SOCK_STREAM, 0)
         guard sock >= 0 else { return false }
         defer { close(sock) }

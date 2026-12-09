@@ -86,6 +86,7 @@ fn main() {
         }
     }
     info!("Starting up from main");
+    exit_with_parent();
 
     // get database directory from args
     let db_dir_arg = args.db;
@@ -106,4 +107,36 @@ fn main() {
     });
     // block on nostr thread to finish.
     handle.join().unwrap();
+}
+
+/// When launched by the Mac app (NOSTR_RELAY_EXIT_WITH_PARENT=1), shut down
+/// if the parent goes away for ANY reason — normal quit, launchd bootout,
+/// SIGKILL or crash. macOS has no PR_SET_PDEATHSIG, and a Process child is
+/// re-parented to launchd (pid 1) instead of being killed, so poll the parent
+/// pid. On change: SIGTERM ourselves (the graceful path, which checkpoints the
+/// database), then hard-exit if that hasn't finished in 20 s.
+fn exit_with_parent() {
+    if std::env::var("NOSTR_RELAY_EXIT_WITH_PARENT").as_deref() != Ok("1") {
+        return;
+    }
+    let parent = std::os::unix::process::parent_id();
+    if parent <= 1 {
+        return; // already orphaned / launched directly by launchd
+    }
+    info!("will exit when parent {} exits", parent);
+    thread::spawn(move || loop {
+        thread::sleep(std::time::Duration::from_secs(1));
+        if std::os::unix::process::parent_id() != parent {
+            // Act before logging: stdout is usually a pipe to the dead parent,
+            // and a log write to it can take this thread down with it.
+            unsafe {
+                libc::kill(libc::getpid(), libc::SIGTERM);
+            }
+            let _ = std::panic::catch_unwind(|| {
+                tracing::warn!("parent {} is gone; shutting down", parent);
+            });
+            thread::sleep(std::time::Duration::from_secs(20));
+            std::process::exit(1);
+        }
+    });
 }
