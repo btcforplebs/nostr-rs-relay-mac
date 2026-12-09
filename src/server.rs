@@ -1450,10 +1450,10 @@ async fn nostr_server(
                             Ok(WrappedEvent(e)) => {
                                 // Validate Spam
                                 if let Err(msg) = check_spam(&e, &settings, dedup_cache.as_ref()) {
-                                    info!("Rejected spam event: {}", msg);
-                                    let notice = Notice::blocked(e.id.clone(), &msg);
-                                    ws_stream.send(make_notice_message(&notice)).await.ok();
-                                    // Also send OK false
+                                    warn!("Rejected event {} kind {} from {}: {}", &e.id[..e.id.len().min(12)], e.kind, &e.pubkey[..e.pubkey.len().min(12)], msg);
+                                    // One OK per event (NIP-01). This used to also send a
+                                    // Notice::blocked, which is itself an OK — clients got two,
+                                    // the first reading "blocked: blocked: ...".
                                     let ok_msg = json!(["OK", e.id, false, msg]);
                                     ws_stream.send(Message::Text(ok_msg.to_string())).await.ok();
                                     continue;

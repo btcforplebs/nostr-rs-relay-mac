@@ -11,6 +11,7 @@
 		AAAA0003 /* NostrEvent.swift in Sources */ = {isa = PBXBuildFile; fileRef = FFFF0003 /* NostrEvent.swift */; };
 		AAAA0005 /* ConfigurationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = FFFF0005 /* ConfigurationService.swift */; };
 		AAAA0006 /* RelayService.swift in Sources */ = {isa = PBXBuildFile; fileRef = FFFF0006 /* RelayService.swift */; };
+		AAAA00EE /* RelayLogFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = FFFF00EE /* RelayLogFile.swift */; };
 		AAAA0007 /* WebSocketClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = FFFF0007 /* WebSocketClient.swift */; };
 		AAAA0021 /* SpamFilterService.swift in Sources */ = {isa = PBXBuildFile; fileRef = FFFF0021 /* SpamFilterService.swift */; };
 		AAAA0008 /* DashboardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FFFF0008 /* DashboardView.swift */; };
@@ -32,6 +33,7 @@
 		FFFF0003 /* NostrEvent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NostrEvent.swift; sourceTree = "<group>"; };
 		FFFF0005 /* ConfigurationService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfigurationService.swift; sourceTree = "<group>"; };
 		FFFF0006 /* RelayService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RelayService.swift; sourceTree = "<group>"; };
+		FFFF00EE /* RelayLogFile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RelayLogFile.swift; sourceTree = "<group>"; };
 		FFFF0007 /* WebSocketClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebSocketClient.swift; sourceTree = "<group>"; };
 		FFFF0021 /* SpamFilterService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpamFilterService.swift; sourceTree = "<group>"; };
 		FFFF0008 /* DashboardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DashboardView.swift; sourceTree = "<group>"; };
@@ -85,6 +87,7 @@
 			children = (
 				FFFF0005 /* ConfigurationService.swift */,
 				FFFF0006 /* RelayService.swift */,
+				FFFF00EE /* RelayLogFile.swift */,
 				FFFF0007 /* WebSocketClient.swift */,
 				FFFF0021 /* SpamFilterService.swift */,
 				FFFF0026 /* DatabaseStatsService.swift */,
@@ -199,6 +202,7 @@
 				AAAA0003 /* NostrEvent.swift in Sources */,
 				AAAA0005 /* ConfigurationService.swift in Sources */,
 				AAAA0006 /* RelayService.swift in Sources */,
+				AAAA00EE /* RelayLogFile.swift in Sources */,
 				AAAA0007 /* WebSocketClient.swift in Sources */,
 				AAAA0021 /* SpamFilterService.swift in Sources */,
 				AAAA0008 /* DashboardView.swift in Sources */,
@@ -368,7 +372,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 10;
+				CURRENT_PROJECT_VERSION = 11;
 				DEVELOPMENT_TEAM = KAD7WNBGH2;
 				CODE_SIGN_ENTITLEMENTS = NostrRelayApp/App/NostrRelayApp.entitlements;
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -381,7 +385,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.3.6;
+				MARKETING_VERSION = 1.3.7;
 				PRODUCT_BUNDLE_IDENTIFIER = com.bitvora.NostrRelayApp;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -397,7 +401,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 10;
+				CURRENT_PROJECT_VERSION = 11;
 				DEVELOPMENT_TEAM = KAD7WNBGH2;
 				CODE_SIGN_ENTITLEMENTS = NostrRelayApp/App/NostrRelayApp.entitlements;
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -410,7 +414,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.3.6;
+				MARKETING_VERSION = 1.3.7;
 				PRODUCT_BUNDLE_IDENTIFIER = com.bitvora.NostrRelayApp;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
